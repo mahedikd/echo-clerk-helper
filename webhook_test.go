@@ -54,4 +54,9 @@ func TestVerifySvixSignature(t *testing.T) {
 		sig := signSvix("id_1", "1700000000", body, key)
 		assert.Error(t, VerifySvixSignature(body, "id_1", "1700000000", sig, "not-a-secret"))
 	})
+	t.Run("rejects an empty decoded secret", func(t *testing.T) {
+		sig := signSvix("id_1", "1700000000", body, nil)
+		assert.Error(t, VerifySvixSignature(body, "id_1", "1700000000", sig, "whsec_"))
+	})
+
 }

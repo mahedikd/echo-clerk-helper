@@ -5,26 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	clerkSDK "github.com/clerk/clerk-sdk-go/v2"
-	"github.com/dgraph-io/ristretto/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func newTestCache(t *testing.T, ttl time.Duration) *UserCache {
-	cache, err := ristretto.NewCache(&ristretto.Config[string, *ClerkUserData]{
-		NumCounters: 1e3,
-		MaxCost:     100,
-		BufferItems: 64,
+	t.Helper()
+	uc := &UserCache{}
+	uc.configure(Config{CacheTTL: ttl, CacheLimit: 100, MetadataKeys: []string{"t_id", "org_id"}})
+	t.Cleanup(func() {
+		uc.mu.Lock()
+		defer uc.mu.Unlock()
+		uc.closeLocked()
 	})
-	require.NoError(t, err)
-	return &UserCache{
-		cache: cache,
-		ttl:   ttl,
-	}
+	return uc
 }
 
 func TestUserCache_GetUserData(t *testing.T) {
@@ -36,7 +35,7 @@ func TestUserCache_GetUserData(t *testing.T) {
 		expected := &ClerkUserData{UserID: "user_cached", Role: "ADMIN"}
 
 		uc.cache.Set("user_cached", expected, 1)
-		time.Sleep(10 * time.Millisecond)
+		uc.cache.Wait()
 
 		apiCalled := false
 		userGet = func(ctx context.Context, userID string) (*clerkSDK.User, error) {
@@ -52,9 +51,8 @@ func TestUserCache_GetUserData(t *testing.T) {
 
 	t.Run("Cache miss fetches from API with extra metadata", func(t *testing.T) {
 		uc := newTestCache(t, 5*time.Minute)
-		Init(Config{MetadataKeys: []string{"t_id", "org_id"}})
 
-		metadata := map[string]interface{}{
+		metadata := map[string]any{
 			"role":   "OWNER",
 			"t_id":   "tenant_1",
 			"org_id": "org_1",
@@ -86,7 +84,7 @@ func TestUserCache_ConcurrentAccess(t *testing.T) {
 
 	uc := newTestCache(t, 5*time.Minute)
 
-	metadata := map[string]interface{}{"role": "ADMIN"}
+	metadata := map[string]any{"role": "ADMIN"}
 	metaBytes, _ := json.Marshal(metadata)
 
 	var callCount int
@@ -104,13 +102,11 @@ func TestUserCache_ConcurrentAccess(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	numReqs := 10
-	for i := 0; i < numReqs; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = uc.GetUserData(context.Background(), "user_concurrent")
-		}()
+	for range 10 {
+		wg.Go(func() {
+			_, err := uc.GetUserData(t.Context(), "user_concurrent")
+			assert.NoError(t, err)
+		})
 	}
 	wg.Wait()
 
@@ -118,17 +114,68 @@ func TestUserCache_ConcurrentAccess(t *testing.T) {
 }
 
 func TestCacheConfiguration(t *testing.T) {
-	// Reset global state for this test
-	userCache = &UserCache{
-		ttl: 5 * time.Minute,
+	uc := newTestCache(t, time.Minute)
+	keys := []string{"role", "t_id"}
+	uc.configure(Config{CacheTTL: 10 * time.Minute, CacheLimit: 2000, MetadataKeys: keys})
+	keys[0] = "changed"
+	assert.Equal(t, 10*time.Minute, uc.config.CacheTTL)
+	assert.EqualValues(t, 2000, uc.config.CacheLimit)
+	assert.EqualValues(t, 2000, uc.cache.MaxCost())
+	assert.Equal(t, "role", uc.config.MetadataKeys[0])
+
+	uc.configure(Config{})
+	assert.Equal(t, 5*time.Minute, uc.config.CacheTTL)
+	assert.EqualValues(t, 100_000, uc.config.CacheLimit)
+}
+
+func TestCacheInvalidationDuringFetch(t *testing.T) {
+	uc := newTestCache(t, time.Minute)
+	origUserGet := userGet
+	t.Cleanup(func() { userGet = origUserGet })
+	started, release := make(chan struct{}), make(chan struct{})
+	releaseFetch := sync.OnceFunc(func() { close(release) })
+	defer releaseFetch()
+	var calls atomic.Int32
+	userGet = func(ctx context.Context, id string) (*clerkSDK.User, error) {
+		role := "MEMBER"
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			role = "ADMIN"
+		}
+		return &clerkSDK.User{ID: id, PublicMetadata: json.RawMessage(`{"role":"` + role + `"}`)}, nil
 	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := uc.GetUserData(t.Context(), "user_role")
+		done <- err
+	}()
+	<-started
+	uc.invalidate("user_role")
+	fresh, err := uc.GetUserData(t.Context(), "user_role")
+	require.NoError(t, err)
+	require.Equal(t, "MEMBER", fresh.Role)
+	releaseFetch()
+	require.NoError(t, <-done)
+	cached, err := uc.GetUserData(t.Context(), "user_role")
+	require.NoError(t, err)
+	assert.Equal(t, "MEMBER", cached.Role)
+	assert.EqualValues(t, 2, calls.Load())
+}
 
-	Init(Config{
-		CacheTTL:   10 * time.Minute,
-		CacheLimit: 2000,
-	})
-
-	userCache.ensureCache()
-
-	assert.Equal(t, 10*time.Minute, userCache.ttl)
+func TestCacheReturnsIndependentData(t *testing.T) {
+	uc := newTestCache(t, time.Minute)
+	origUserGet := userGet
+	t.Cleanup(func() { userGet = origUserGet })
+	userGet = func(ctx context.Context, id string) (*clerkSDK.User, error) {
+		return &clerkSDK.User{ID: id, PublicMetadata: json.RawMessage(`{"role":"MEMBER","t_id":"tenant_1"}`)}, nil
+	}
+	first, err := uc.GetUserData(t.Context(), "user_isolated")
+	require.NoError(t, err)
+	first.Role = "ADMIN"
+	first.Extra["t_id"] = "tenant_2"
+	second, err := uc.GetUserData(t.Context(), "user_isolated")
+	require.NoError(t, err)
+	assert.Equal(t, "MEMBER", second.Role)
+	assert.Equal(t, "tenant_1", second.Extra["t_id"])
 }

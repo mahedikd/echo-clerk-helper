@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/clerk/clerk-sdk-go/v2"
 	"github.com/labstack/echo/v5"
@@ -21,12 +20,28 @@ func TestRequireAuth(t *testing.T) {
 		Extra:  map[string]string{"t_id": "tenant_123"},
 	}
 
-	userCache.ensureCache()
+	Init(Config{})
+	t.Cleanup(StartCacheCleanup())
 	userCache.cache.Set(userID, userData, 1)
-	time.Sleep(10 * time.Millisecond)
+	userCache.cache.Wait()
 
 	origSessionClaimsFromContext := sessionClaimsFromContext
 	defer func() { sessionClaimsFromContext = origSessionClaimsFromContext }()
+
+	t.Run("Missing claims denied", func(t *testing.T) {
+		sessionClaimsFromContext = func(context.Context) (*clerk.SessionClaims, bool) {
+			return nil, true
+		}
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		rec := httptest.NewRecorder()
+		c := echo.NewContext(req, rec, e)
+		handler := RequireAuth(nil)(func(*echo.Context) error {
+			t.Fatal("handler must not run")
+			return nil
+		})
+		assert.NoError(t, handler(c))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
 
 	t.Run("Authorized ADMIN", func(t *testing.T) {
 		handler := RequireAuth([]string{"ADMIN"})(func(c *echo.Context) error {

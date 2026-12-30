@@ -26,14 +26,10 @@ type Config struct {
 
 type ctxKey struct{}
 
-var (
-	config      = Config{}
-	userDataKey = ctxKey{}
-)
+var userDataKey = ctxKey{}
 
 func Init(cfg Config) {
-	config = cfg
-	userCache.ensureCache()
+	userCache.configure(cfg)
 }
 
 var sessionClaimsFromContext = clerk.SessionClaimsFromContext
@@ -42,7 +38,7 @@ func RequireAuth(allowedRoles []string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			claims, ok := sessionClaimsFromContext(c.Request().Context())
-			if !ok {
+			if !ok || claims == nil || claims.Subject == "" {
 				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 			}
 
@@ -78,15 +74,17 @@ func ValidateAndGetUserData(ctx context.Context, token string, roles []string) (
 		return nil, err
 	}
 
+	if claims == nil || claims.Subject == "" {
+		return nil, errors.New("unauthorized")
+	}
+
 	u, err := userCache.GetUserData(ctx, claims.Subject)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(roles) > 0 {
-		if !slices.Contains(roles, u.Role) {
-			return nil, errors.New("forbidden")
-		}
+	if len(roles) > 0 && !slices.Contains(roles, u.Role) {
+		return nil, errors.New("forbidden")
 	}
 	return u, nil
 }

@@ -66,7 +66,7 @@ func main() {
     defer cancel()
     _, _ = jwks.Get(ctx, &jwks.GetParams{})
 
-    // 4. Recommended: Start cache cleanup
+    // 4. Recommended: Close cache on shutdown
     stop := clerkhelper.StartCacheCleanup()
     defer stop()
 }
@@ -78,7 +78,7 @@ func main() {
 
 ```go
 import (
-    "github.com/labstack/echo/v4"
+    "github.com/labstack/echo/v5"
     clerkhttp "github.com/clerk/clerk-sdk-go/v2/http"
     "github.com/mahedikd/echo-clerk-helper/v2"
 )
@@ -101,7 +101,7 @@ func Register(e *echo.Echo) {
 ### Accessing User Data in Handlers
 
 ```go
-func handleProfile(c echo.Context) error {
+func handleProfile(c *echo.Context) error {
     user, ok := clerkhelper.GetUserFromContext(c)
     if !ok {
         return c.JSON(401, "unauthorized")
@@ -123,9 +123,10 @@ func handleProfile(c echo.Context) error {
 | :--------------------- | :-------------------------------------- | :----------------------------------------------------- |
 | **Init**               | `Init(Config)`                          | Initializes the package with metadata keys to extract. |
 | **RequireAuth**        | `RequireAuth([]string)`                 | Echo middleware for RBAC and session verification.     |
-| **GetUserFromContext** | `GetUserFromContext(echo.Context)`      | Retrieves `ClerkUserData` from the Echo context.       |
+| **GetUserFromContext** | `GetUserFromContext(*echo.Context)`      | Retrieves `ClerkUserData` from the Echo context.       |
 | **GetUserData**        | `GetUserData(context.Context, string)`  | Fetches cached user data directly using a User ID.     |
-| **ValidateClerkToken** | `ValidateClerkToken(ctx, token, roles)` | Manual token verification and role checking.           |
+| **ValidateAndGetUserData** | `ValidateAndGetUserData(ctx, token, roles)` | Verifies a session token and returns the authorized user data or an error. |
+| **ValidateClerkToken** | `ValidateClerkToken(ctx, token, roles)` | Manual token verification and role checking; returns a boolean.           |
 | **InvalidateCache**    | `InvalidateCache(string)`               | Evicts a user from the in-memory cache (next fetch hits Clerk API). Useful after metadata updates. |
 | **StartCacheCleanup**  | `StartCacheCleanup()`                   | Returns a function to gracefully close the cache.      |
 | **VerifySvixSignature** | `VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, secret string) error` | Verifies a Clerk/Svix webhook request (HMAC-SHA256 over `id.timestamp.payload`, base64 `v1,` signatures, `whsec_<key>` secrets). |
@@ -152,6 +153,18 @@ type Config struct {
 }
 ```
 
+## Cache and webhook behavior
+
+The public v2 API supports Echo v5. CacheLimit counts users (not bytes). Configure the helper before serving requests; repeated configuration with different settings resets the previous cache. Returned user records are independent copies. Invalidation is process-local and prevents older in-flight requests from repopulating the cache; requests already in progress may still receive the results of their original fetch. The cache is safe to close once during application shutdown.
+
+`VerifySvixSignature` authenticates the exact raw body and signed headers. It does **not** enforce timestamp freshness or webhook delivery idempotency. Apply those checks in your route before performing any privileged action.
+
 ## License
 
 MIT License - see the [LICENSE](LICENSE) file for details.
+
+## Maintenance
+
+Current dependencies use Clerk SDK v2, Echo v5, Ristretto v2 and the supported go-jose v4 through the Clerk SDK. Go 1.26.2 remains the minimum to avoid forcing downstream applications to upgrade their toolchains.
+
+Use `make check` for tests, race checks, vet and module integrity. After committing on main, publish a new Go module version with `make version v=2.x.y` (replace the placeholder with the next version). The release target runs the checks and pushes the commit and tag together. Smoke-test the middleware in a consuming app before adopting the new version.
