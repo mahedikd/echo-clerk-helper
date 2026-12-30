@@ -22,6 +22,8 @@ type Config struct {
 	MetadataKeys []string
 	CacheTTL     time.Duration
 	CacheLimit   int64
+	// StrictMetadata rejects non-string values for role and requested metadata keys.
+	StrictMetadata bool
 }
 
 type ctxKey struct{}

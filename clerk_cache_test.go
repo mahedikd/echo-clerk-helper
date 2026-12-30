@@ -145,10 +145,14 @@ func TestCacheInvalidationDuringFetch(t *testing.T) {
 		}
 		return &clerkSDK.User{ID: id, PublicMetadata: json.RawMessage(`{"role":"` + role + `"}`)}, nil
 	}
-	done := make(chan error, 1)
+	type lookupResult struct {
+		data *ClerkUserData
+		err  error
+	}
+	done := make(chan lookupResult, 1)
 	go func() {
-		_, err := uc.GetUserData(t.Context(), "user_role")
-		done <- err
+		data, err := uc.GetUserData(t.Context(), "user_role")
+		done <- lookupResult{data, err}
 	}()
 	<-started
 	uc.invalidate("user_role")
@@ -156,7 +160,9 @@ func TestCacheInvalidationDuringFetch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "MEMBER", fresh.Role)
 	releaseFetch()
-	require.NoError(t, <-done)
+	first := <-done
+	require.NoError(t, first.err)
+	assert.Equal(t, "MEMBER", first.data.Role)
 	cached, err := uc.GetUserData(t.Context(), "user_role")
 	require.NoError(t, err)
 	assert.Equal(t, "MEMBER", cached.Role)
@@ -178,4 +184,34 @@ func TestCacheReturnsIndependentData(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "MEMBER", second.Role)
 	assert.Equal(t, "tenant_1", second.Extra["t_id"])
+}
+
+func TestStrictMetadata(t *testing.T) {
+	origUserGet := userGet
+	t.Cleanup(func() { userGet = origUserGet })
+	for _, tc := range []struct {
+		name, metadata    string
+		strict, wantError bool
+	}{
+		{"malformed tenant strict", `{"role":"OWNER","t_id":123}`, true, true},
+		{"malformed tenant permissive", `{"role":"OWNER","t_id":123}`, false, false},
+		{"malformed role strict", `{"role":false}`, true, true},
+		{"missing tenant strict", `{"role":"OWNER"}`, true, false},
+		{"null tenant strict", `{"role":"OWNER","t_id":null}`, true, false},
+		{"valid tenant strict", `{"role":"ADMIN","t_id":"tenant_1"}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uc := newTestCache(t, time.Minute)
+			uc.configure(Config{MetadataKeys: []string{"t_id"}, StrictMetadata: tc.strict, CacheLimit: 100})
+			userGet = func(ctx context.Context, id string) (*clerkSDK.User, error) {
+				return &clerkSDK.User{ID: id, PublicMetadata: json.RawMessage(tc.metadata)}, nil
+			}
+			_, err := uc.GetUserData(t.Context(), "user_metadata")
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

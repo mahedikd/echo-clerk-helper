@@ -17,6 +17,7 @@ import (
 )
 
 var userGet = user.Get
+var errCacheInvalidated = errors.New("Clerk user cache invalidated during lookup")
 
 type UserCache struct {
 	mu         sync.Mutex
@@ -39,7 +40,7 @@ func (uc *UserCache) configure(cfg Config) {
 		cfg.CacheLimit = 100_000
 	}
 	if uc.cache != nil && uc.config.CacheTTL == cfg.CacheTTL &&
-		uc.config.CacheLimit == cfg.CacheLimit && slices.Equal(uc.config.MetadataKeys, cfg.MetadataKeys) {
+		uc.config.CacheLimit == cfg.CacheLimit && uc.config.StrictMetadata == cfg.StrictMetadata && slices.Equal(uc.config.MetadataKeys, cfg.MetadataKeys) {
 		return
 	}
 
@@ -86,6 +87,15 @@ func cloneUserData(data *ClerkUserData) *ClerkUserData {
 }
 
 func (uc *UserCache) GetUserData(ctx context.Context, userID string) (*ClerkUserData, error) {
+	for {
+		data, err := uc.lookup(ctx, userID)
+		if !errors.Is(err, errCacheInvalidated) {
+			return data, err
+		}
+	}
+}
+
+func (uc *UserCache) lookup(ctx context.Context, userID string) (*ClerkUserData, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -128,19 +138,26 @@ func (uc *UserCache) GetUserData(ctx context.Context, userID string) (*ClerkUser
 		}
 
 		data := &ClerkUserData{UserID: u.ID, Extra: make(map[string]string)}
-		data.Role, _ = meta["role"].(string)
+		role, ok := meta["role"].(string)
+		if cfg.StrictMetadata && !ok && meta["role"] != nil {
+			return nil, errors.New("invalid Clerk role metadata")
+		}
+		data.Role = role
 		for _, k := range cfg.MetadataKeys {
 			if v, ok := meta[k].(string); ok {
 				data.Extra[k] = v
+			} else if cfg.StrictMetadata && meta[k] != nil {
+				return nil, fmt.Errorf("invalid Clerk metadata: %s", k)
 			}
 		}
 
 		uc.mu.Lock()
 		defer uc.mu.Unlock()
-		if uc.generation == generation {
-			if uc.cache.SetWithTTL(userID, data, 1, cfg.CacheTTL) {
-				uc.cache.Wait()
-			}
+		if uc.generation != generation {
+			return nil, errCacheInvalidated
+		}
+		if uc.cache.SetWithTTL(userID, data, 1, cfg.CacheTTL) {
+			uc.cache.Wait()
 		}
 		return data, nil
 	})
@@ -149,6 +166,15 @@ func (uc *UserCache) GetUserData(ctx context.Context, userID string) (*ClerkUser
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case res := <-result:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		uc.mu.Lock()
+		invalidated := uc.generation != generation
+		uc.mu.Unlock()
+		if invalidated {
+			return nil, errCacheInvalidated
+		}
 		if res.Err != nil {
 			return nil, res.Err
 		}

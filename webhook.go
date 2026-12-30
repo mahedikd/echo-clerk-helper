@@ -29,6 +29,9 @@ func VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, s
 	if err != nil {
 		return fmt.Errorf("invalid webhook secret base64: %w", err)
 	}
+	if len(keyBytes) == 0 {
+		return errors.New("empty webhook secret")
+	}
 
 	mac := hmac.New(sha256.New, keyBytes)
 	io.WriteString(mac, svixID+"."+svixTimestamp+".")

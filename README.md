@@ -150,12 +150,13 @@ type Config struct {
     MetadataKeys []string      // List of keys to pull from public_metadata
     CacheTTL     time.Duration // Time-to-live for cached users
     CacheLimit   int64         // Maximum number of users to cache
+    StrictMetadata bool       // Reject non-string role or requested metadata values (optional)
 }
 ```
 
 ## Cache and webhook behavior
 
-The public v2 API supports Echo v5. CacheLimit counts users (not bytes). Configure the helper before serving requests; repeated configuration with different settings resets the previous cache. Returned user records are independent copies. Invalidation is process-local and prevents older in-flight requests from repopulating the cache; requests already in progress may still receive the results of their original fetch. The cache is safe to close once during application shutdown.
+The public v2 API supports Echo v5. CacheLimit counts users (not bytes). Configure the helper before serving requests; repeated configuration with different settings resets the previous cache. Returned user records are independent copies. Invalidation is process-local; overlapping metadata requests retry instead of returning or caching pre-invalidation roles. Enable StrictMetadata when missing metadata has authorization significance: configured metadata keys and role must be strings when present and non-null. Absent/null metadata retains the existing empty-value behavior. The cache is safe to close once during application shutdown.
 
 `VerifySvixSignature` authenticates the exact raw body and signed headers. It does **not** enforce timestamp freshness or webhook delivery idempotency. Apply those checks in your route before performing any privileged action.
 
