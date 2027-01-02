@@ -81,7 +81,6 @@ func TestDecideRoleSync(t *testing.T) {
 
 func TestClerkRoleOperations(t *testing.T) {
 	ctx := t.Context()
-	// All SDK calls use a loopback HTTP fixture, including real PATCH merge semantics.
 	metadata := map[string]any{"t_id": "team-a", "role": "AGENT", "role_id": "old-id", "unrelated": "preserve"}
 	stamp := time.Now().Add(-time.Minute).UnixMilli()
 	patches, invites, requests := 0, 0, 0

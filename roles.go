@@ -25,8 +25,7 @@ var (
 	ErrRoleConflict      = errors.New("Clerk role changed or synchronization requires review")
 )
 
-// NormalizeRole produces canonical lowercase, dash-separated role names.
-// Existing apps can retain exact legacy names when needed; auth behavior is unchanged.
+// NormalizeRole produces canonical lowercase, dash-separated names.
 func NormalizeRole(name string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(name))), "-")
 }
@@ -53,22 +52,18 @@ func PermissionsWithin(requested, granted []string) bool {
 	return !slices.ContainsFunc(requested, func(p string) bool { return p == "" || !slices.Contains(granted, p) })
 }
 
-// CanDelegateRole checks only protected names and the permission ceiling. The app
-// must also authorize the actor, target's existing role, scope, and account lifecycle.
+// CanDelegateRole checks protected names and permission ceilings, not app authorization.
 func CanDelegateRole(role string, requested, granted []string) bool {
 	return validRole(NormalizeRole(role)) && !IsProtectedRole(role) && PermissionsWithin(requested, granted)
 }
 
-// RoleSnapshot is an uncached, authenticated Clerk backend observation.
-// Role is the exact metadata string (including legacy uppercase names).
-// ScopeKey is the app's tenant/site metadata key; empty means explicitly unscoped.
+// RoleSnapshot preserves exact Clerk metadata. An empty ScopeKey is explicitly unscoped.
 type RoleSnapshot struct {
 	UserID, ScopeKey, Scope, Role string
 	UpdatedAt                     time.Time
 }
 
-// Clerk's SDK joins URL paths without escaping each ID; reject path/query
-// characters at this boundary even if the caller supplied an invalid account ID.
+// The SDK joins URL paths without escaping IDs.
 func validClerkUserID(id string) bool {
 	if !strings.HasPrefix(id, "user_") || len(id) <= len("user_") || len(id) > 255 {
 		return false
@@ -133,8 +128,7 @@ func roleSnapshot(u *clerk.User, userID, scopeKey string) (RoleSnapshot, error) 
 	return RoleSnapshot{UserID: userID, ScopeKey: scopeKey, Scope: scope, Role: role, UpdatedAt: time.UnixMilli(u.UpdatedAt).UTC()}, nil
 }
 
-// ReadClerkRole bypasses the auth cache, so synchronization does not rely on stale
-// session metadata. Compare Scope to the trusted local account before using it.
+// ReadClerkRole bypasses the auth cache. Verify Scope against the local account.
 func ReadClerkRole(ctx context.Context, userID, scopeKey string) (RoleSnapshot, error) {
 	if !validClerkUserID(userID) || !validScopeKey(scopeKey) {
 		return RoleSnapshot{}, ErrInvalidRole
@@ -164,7 +158,7 @@ func roleMetadata(role string, extra map[string]any) (json.RawMessage, error) {
 	return json.Marshal(m)
 }
 
-// Verify the exact keys requested; nil values can be removed by Clerk's merge PATCH.
+// Clerk removes metadata keys patched with null.
 func matchesMetadata(raw, requested json.RawMessage) bool {
 	var got, want map[string]any
 	read := func(data json.RawMessage, dest *map[string]any) error {
@@ -183,12 +177,8 @@ func matchesMetadata(raw, requested json.RawMessage) bool {
 	return true
 }
 
-// UpdateClerkRole re-reads the expected revision and scope, then only patches role
-// and explicitly supplied metadata keys (e.g. {"role_id": nil}). It verifies the
-// returned identity, role, revision and patch; it never changes the bound scope.
-// Caller must authorize the change, serialize local writes and persist the result.
-// Clerk does not offer an atomic compare-and-swap here: a concurrent external
-// update between the GET and PATCH remains possible and requires reconciliation.
+// UpdateClerkRole checks the expected snapshot, merges metadata and verifies the result.
+// The caller authorizes and persists the change; Clerk GET/PATCH is not atomic.
 func UpdateClerkRole(ctx context.Context, expected RoleSnapshot, role string, extra map[string]any) (RoleSnapshot, error) {
 	if !validClerkUserID(expected.UserID) || expected.UpdatedAt.IsZero() || !validScope(expected.ScopeKey, expected.Scope) || (expected.Role != "" && !validRole(expected.Role)) {
 		return RoleSnapshot{}, ErrInvalidRole
@@ -232,9 +222,7 @@ func UpdateClerkRole(ctx context.Context, expected RoleSnapshot, role string, ex
 	return updated, nil
 }
 
-// RoleSyncState contains the app's existing locally committed role and sync fence.
-// PendingRole, ChangedAt and ProviderUpdatedAt may come from any storage model.
-// For durable recovery, the caller persists them together with local assignment.
+// RoleSyncState holds the app's committed assignment and durable sync fence.
 type RoleSyncState struct {
 	UserID, ScopeKey, Scope, Role, PendingRole string
 	ChangedAt, ProviderUpdatedAt               time.Time
@@ -249,9 +237,8 @@ const (
 	RoleSyncAcknowledge RoleSyncAction = "acknowledge"
 )
 
-// DecideRoleSync uses a fresh ReadClerkRole observation, not a mutable webhook
-// payload. It returns a decision only. The app owns persistence, known-role checks,
-// account/tenant/seat protections and last-admin rules. An error requires review.
+// DecideRoleSync requires a fresh ReadClerkRole observation, not webhook metadata.
+// The app validates and persists any resulting change.
 func DecideRoleSync(local RoleSyncState, remote RoleSnapshot, now time.Time) (RoleSyncAction, error) {
 	if !validClerkUserID(local.UserID) || !validRole(local.Role) || !validScope(local.ScopeKey, local.Scope) || now.IsZero() || remote.UpdatedAt.IsZero() || (remote.Role != "" && !validRole(remote.Role)) {
 		return RoleSyncKeep, ErrInvalidRole
@@ -287,10 +274,8 @@ func DecideRoleSync(local RoleSyncState, remote RoleSnapshot, now time.Time) (Ro
 	return RoleSyncApplyRemote, nil
 }
 
-// InviteWithRole creates an invitation using the SDK's existing options and
-// the supplied app-owned public metadata (tenant/site, role_id, etc.). It does
-// not approve seats, grant access or persist invitation status. App must verify
-// invite permissions, scope and duplicate/seat policies before calling.
+// InviteWithRole creates a Clerk invitation with explicit role metadata.
+// The app checks scope, permissions, duplicates and seat limits.
 func InviteWithRole(ctx context.Context, params invitation.CreateParams, role string, extra map[string]any) (*clerk.Invitation, error) {
 	addr, err := mail.ParseAddress(params.EmailAddress)
 	if err != nil || addr.Address != params.EmailAddress || params.PublicMetadata != nil {

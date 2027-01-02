@@ -12,12 +12,8 @@ import (
 	"time"
 )
 
-// VerifySvixSignature verifies a Clerk webhook request using the Svix
-// signature scheme. The secret must be in the form "<prefix>_<base64key>"
-// (e.g. "whsec_<key>"). Signed content is "<svixID>.<svixTimestamp>.<payload>"
-// HMAC-SHA256'd with the decoded key; any "v1,<sig>" entry in the Svix
-// signature header that matches is accepted. Callers must separately enforce
-// timestamp freshness and idempotency; this function verifies signatures only.
+// VerifySvixSignature authenticates the raw Svix payload and signed headers.
+// It does not enforce timestamp freshness or delivery idempotency.
 func VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, secret string) error {
 	if svixID == "" || svixTimestamp == "" || svixSignature == "" {
 		return errors.New("missing svix headers")
@@ -56,8 +52,6 @@ func VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, s
 	return errors.New("invalid webhook signature")
 }
 
-// Webhook freshness errors allow HTTP adapters to preserve their existing
-// missing/malformed/stale response behavior without reimplementing validation.
 var (
 	ErrSvixMissingHeaders   = errors.New("missing svix headers")
 	ErrSvixInvalidTimestamp = errors.New("invalid svix timestamp")
@@ -66,10 +60,8 @@ var (
 
 const SvixMaxAge = 5 * time.Minute
 
-// VerifySvixWebhook verifies a strict Clerk whsec_ signature and the signed
-// timestamp within five minutes of now, in either direction. Use time.Now()
-// in production and a fixed clock for tests. Delivery replay/deduplication
-// and body limits remain the caller's responsibility.
+// VerifySvixWebhook checks the strict Clerk signature and five-minute timestamp window.
+// Delivery deduplication and body limits remain with the caller.
 func VerifySvixWebhook(payload []byte, svixID, svixTimestamp, svixSignature, secret string, now time.Time) error {
 	if svixID == "" || svixTimestamp == "" || svixSignature == "" {
 		return ErrSvixMissingHeaders
