@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // VerifySvixSignature verifies a Clerk webhook request using the Svix
@@ -52,4 +54,39 @@ func VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, s
 		}
 	}
 	return errors.New("invalid webhook signature")
+}
+
+// Webhook freshness errors allow HTTP adapters to preserve their existing
+// missing/malformed/stale response behavior without reimplementing validation.
+var (
+	ErrSvixMissingHeaders   = errors.New("missing svix headers")
+	ErrSvixInvalidTimestamp = errors.New("invalid svix timestamp")
+	ErrSvixStaleTimestamp   = errors.New("stale svix timestamp")
+)
+
+const SvixMaxAge = 5 * time.Minute
+
+// VerifySvixWebhook verifies a strict Clerk whsec_ signature and the signed
+// timestamp within five minutes of now, in either direction. Use time.Now()
+// in production and a fixed clock for tests. Delivery replay/deduplication
+// and body limits remain the caller's responsibility.
+func VerifySvixWebhook(payload []byte, svixID, svixTimestamp, svixSignature, secret string, now time.Time) error {
+	if svixID == "" || svixTimestamp == "" || svixSignature == "" {
+		return ErrSvixMissingHeaders
+	}
+	if !strings.HasPrefix(secret, "whsec_") {
+		return errors.New("invalid webhook secret prefix")
+	}
+	if err := VerifySvixSignature(payload, svixID, svixTimestamp, svixSignature, secret); err != nil {
+		return err
+	}
+	timestamp, err := strconv.ParseInt(svixTimestamp, 10, 64)
+	if err != nil || now.IsZero() {
+		return ErrSvixInvalidTimestamp
+	}
+	age := now.Sub(time.Unix(timestamp, 0))
+	if age < -SvixMaxAge || age > SvixMaxAge {
+		return ErrSvixStaleTimestamp
+	}
+	return nil
 }

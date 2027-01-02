@@ -130,6 +130,7 @@ func handleProfile(c *echo.Context) error {
 | **InvalidateCache**    | `InvalidateCache(string)`               | Evicts a user from the in-memory cache (next fetch hits Clerk API). Useful after metadata updates. |
 | **StartCacheCleanup**  | `StartCacheCleanup()`                   | Returns a function to gracefully close the cache.      |
 | **VerifySvixSignature** | `VerifySvixSignature(payload []byte, svixID, svixTimestamp, svixSignature, secret string) error` | Verifies a Clerk/Svix webhook request (HMAC-SHA256 over `id.timestamp.payload`, base64 `v1,` signatures, `whsec_<key>` secrets). |
+| **VerifySvixWebhook** | `VerifySvixWebhook(payload, id, timestamp, signature, secret, now) error` | Strict Clerk `whsec_` signature plus signed timestamp freshness within five minutes. |
 
 ## Data Structures
 
@@ -158,7 +159,7 @@ type Config struct {
 
 The public v2 API supports Echo v5. CacheLimit counts users (not bytes). Configure the helper before serving requests; repeated configuration with different settings resets the previous cache. Returned user records are independent copies. Invalidation is process-local; overlapping metadata requests retry instead of returning or caching pre-invalidation roles. Enable StrictMetadata when missing metadata has authorization significance: configured metadata keys and role must be strings when present and non-null. Absent/null metadata retains the existing empty-value behavior. The cache is safe to close once during application shutdown.
 
-`VerifySvixSignature` authenticates the exact raw body and signed headers. It does **not** enforce timestamp freshness or webhook delivery idempotency. Apply those checks in your route before performing any privileged action.
+`VerifySvixSignature` authenticates the exact raw body and signed headers. It does **not** enforce timestamp freshness or webhook delivery idempotency. For new Clerk webhook routes, use `VerifySvixWebhook` with `time.Now()` to enforce both signature and a five-minute past/future timestamp window. Its typed missing/invalid/stale timestamp errors can be mapped to HTTP responses. Request body limits and durable delivery deduplication stay with the consuming app; signature freshness alone is not replay prevention.
 
 ## License
 
